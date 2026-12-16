@@ -1,0 +1,13 @@
+/target
+# Windows test builds made by scripts/build-windows.sh.
+/dist/
+*.png
+!docs/*.png
+!docs/screenshots/*.png
+!assets/*.png
+# Launcher icons are build input: a clone without them cannot make an APK.
+!android/res/**/*.png
+/data
+# Agent scratch notes, not product code.
+.workbuddy/
+.DS_Store

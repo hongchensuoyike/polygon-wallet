@@ -1,0 +1,173 @@
+[package]
+name = "polygon-wallet"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "Polygon single-signature wallet with keys in the system vault: phone-shaped Rune UI"
+
+# The app itself is a library so Android can load it as a `cdylib` (`src/android_jni.rs`
+# exports `JNI_OnLoad`); `src/main.rs` is the desktop binary that calls the same entry point.
+[lib]
+name = "polygon_wallet"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "polygon-wallet"
+path = "src/main.rs"
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+# Rune builds from the sibling checkout `../rune` (here D:\web\rune, upstream branch `dev`,
+# fast-forwarded every five hours by the refresh-rune.ps1 job in the opencode files dir). `rune`,
+# `rune-kit` and every [patch.crates-io] entry below point into that one tree, so a rebuild
+# picks up whatever HEAD the checkout is on; its `vendor/` holds the patched crates. There is no
+# rev to bump: the relative path is the whole pin, so the checkout must sit next to this repo.
+rune = { path = "../rune/crates/rune" }
+rune-kit = { path = "../rune/crates/rune-kit", default-features = false, features = ["sortable"] }
+qrcodegen = "1.8" # 收款地址二维码；矩阵用 canvas_with 的 Shape::rect 绘制
+# Recipient QR scanning: `image` turns the picker's PNG/JPEG bytes into pixels and `rxing`
+# decodes one symbol. Both are pure Rust and run on every target; the payload is parsed
+# fail-closed by `model::scan_address`.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rxing = { version = "0.9.4", default-features = false, features = ["qrcode", "decoders", "encoding_rs"] }
+
+# Real wallet layers: key derivation and EIP-1559 signing, Polygon RPC, public-record storage,
+# and the platform key vault. These are pure-Rust business logic; TLS is the one native
+# dependency network access cannot avoid.
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.10"
+getrandom = "0.2"
+zeroize = "1"
+# The app password seals a random master key with Argon2id + XChaCha20-Poly1305; the master
+# seals every wallet key. Pure Rust, so the at-rest envelope is the same on every target.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+# Standard Ethereum keystore v3 export: PBKDF2-HMAC-SHA256 (or scrypt on read), AES-128-CTR and
+# a Keccak-256 MAC. These are the primitives every Web3 wallet already reads.
+aes = "0.8"
+ctr = "0.9"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+scrypt = { version = "0.11", default-features = false }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+# JSON for the standard keystore file and the public records.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+sys-locale = "0.3" # 系统语言（Android/iOS 没有 LANG 变量）
+
+keyring-core = "1"
+
+# The encrypted backup asks the user where to save it with the window's native Save dialog.
+# Rune compiles that dialog only for desktop targets (its mobile host has no path picker), so
+# keep the feature off Android/iOS rather than pulling rfd/portal crates into their builds.
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+rune = { path = "../rune/crates/rune", features = ["native-file-dialog"] }
+# Live QR capture for the address scanner: nokhwa's native backend is V4L2 on Linux,
+# MediaFoundation on Windows and AVFoundation on macOS. Android's Rune host has no camera
+# API, so that target keeps the image picker; iOS talks to AVFoundation directly in
+# src/camera/ios.rs because nokhwa's macOS bindings do not compile for the iOS SDK.
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }
+
+# Android uses the app sandbox path in `store.rs`; every other target uses XDG-style dirs.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+directories = "6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+# Windows Hello for the launch lock. UserConsentVerifier is a WinRT class; RoInitialize gives
+# the worker thread its apartment. The unsafe calls are documented in src/gate/windows.rs.
+# Foundation + the Win32 window calls are for IUserConsentVerifierInterop, which owns the Hello
+# prompt to the app window (centered and modal) instead of leaving it unowned in a corner.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Security_Credentials_UI",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The async operation type IUserConsentVerifierInterop returns. It is already in the tree through
+# `windows`, which does not re-export it.
+windows-future = "0.3"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+# Touch ID / Face ID for the launch lock, through LocalAuthentication. The unsafe objc2 calls
+# live in src/gate/apple.rs, the documented platform exception.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSString", "NSError", "NSDictionary", "NSValue", "NSObject", "NSAutoreleasePool",
+] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "block2"] }
+block2 = { version = "0.6", default-features = false, features = ["alloc"] }
+
+# Live camera capture on iOS. nokhwa's macOS bindings do not compile for the iOS SDK, so
+# src/camera/ios.rs talks to AVFoundation directly: a video-data output delivers BGRA frames
+# to a delegate on its own serial queue, which copies them into the shared RGBA channel.
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoDataOutput",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "CMSampleBuffer",
+    "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
+dispatch2 = "0.3"
+
+# Android has no keyring v1 backend: `android-native-keyring-store` keeps an AES key in
+# Android Keystore and only ciphertext in SharedPreferences. `android_jni` supplies the
+# `Application` context it reads through `ndk-context`.
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "1"
+jni = "0.21"
+ndk-context = "0.1"
+# Cargo does not inherit [patch.crates-io] from dependencies; patch from the same sibling
+# checkout as `rune` (see the dependency comment above) so one tree carries everything.
+[patch.crates-io]
+wgpu = { path = "../rune/vendor/wgpu" }
+wgpu-hal = { path = "../rune/vendor/wgpu-hal" }
+naga = { path = "../rune/vendor/naga" }
+
+
+[build-dependencies]
+serde_json = "1"
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3
+
+# 依赖只产出「行号表」级别的调试信息，不产出完整变量信息：
+# rune 的 rlib 单个体积从 1.5 GB 降到几百 MB，codegen 和链接都明显变快；
+# 本 crate 自身仍是完整 debug 信息，调试自己的代码不受影响。
+[profile.dev.package."*"]
+debug = "line-tables-only"
